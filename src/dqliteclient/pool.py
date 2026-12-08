@@ -1,6 +1,7 @@
 """A pool of connections to the cluster leader."""
 
 import asyncio
+import collections
 import contextlib
 import logging
 import os
@@ -128,9 +129,10 @@ class ConnectionPool:
         self._timeout = timeout
         self._idle: list[DqliteConnection] = []
         self._size = 0
-        self._condition = asyncio.Condition()
+        self._waiters: collections.deque[asyncio.Future[None]] = collections.deque()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._initialized = False
+        self._initialize_lock = asyncio.Lock()
         self._closed_flag = [False]
         self._pid = get_current_pid()
         self._finalizer = weakref.finalize(self, _warn_if_unclosed, self._closed_flag, self._pid)
@@ -163,45 +165,89 @@ class ConnectionPool:
     async def _create_connection(self) -> DqliteConnection:
         return await self._cluster.connect(self._database, **self._connect_options)
 
+    # -- bookkeeping: synchronous, so a cancel cannot land inside it -------------
+
+    def _wake(self, *, everyone: bool = False) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                if not everyone:
+                    return
+
+    def _reserve(self, count: int) -> None:
+        self._size += count
+
+    def _unreserve(self, count: int) -> None:
+        self._size -= count
+        self._wake(everyone=True)
+
+    def _take_idle(self) -> DqliteConnection | None:
+        while self._idle:
+            conn = self._idle.pop()
+            if conn.is_connected:
+                return conn
+            self._size -= 1
+            conn.terminate()
+        return None
+
+    def _checkin(self, conn: DqliteConnection, reusable: bool) -> bool:
+        """Pool the connection or give its slot back; False if the caller must close it."""
+        pooled = reusable and not self.closed
+        if pooled:
+            self._idle.append(conn)
+        else:
+            self._size -= 1
+        self._wake()
+        return pooled
+
+    # -- lifecycle ---------------------------------------------------------------
+
     async def initialize(self) -> None:
         """Open ``min_size`` connections up front. Idempotent."""
         self._check_usable()
-        if self._initialized:
-            return
-        self._initialized = True
-        async with self._condition:
+        async with self._initialize_lock:
+            self._check_usable()
+            if self._initialized:
+                return
             wanted = max(0, self._min_size - self._size)
-            self._size += wanted
-        results = await asyncio.gather(
-            *(self._create_connection() for _ in range(wanted)), return_exceptions=True
-        )
-        opened = [r for r in results if isinstance(r, DqliteConnection)]
-        failures = [r for r in results if isinstance(r, BaseException)]
-        async with self._condition:
+            self._reserve(wanted)
+            tasks = [asyncio.ensure_future(self._create_connection()) for _ in range(wanted)]
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            except BaseException:
+                self._unreserve(wanted)
+                for task in tasks:
+                    if task.done() and not task.cancelled() and task.exception() is None:
+                        task.result().terminate()
+                raise
+            opened = [r for r in results if isinstance(r, DqliteConnection)]
+            failures = [r for r in results if isinstance(r, BaseException)]
             if failures or self.closed:
-                self._size -= wanted
-            else:
-                self._idle.extend(opened)
-            self._condition.notify_all()
-        if failures or self.closed:
-            self._initialized = False
-            await asyncio.gather(*(c.close() for c in opened), return_exceptions=True)
-            for failure in failures:
-                if isinstance(failure, asyncio.CancelledError | KeyboardInterrupt | SystemExit):
-                    raise failure
-            if failures:
-                for failure in failures:
-                    logger.warning(
-                        "pool.initialize: _create_connection failed: %s: %s",
-                        type(failure).__name__,
-                        failure,
-                    )
-                if len(failures) == 1:
-                    raise failures[0]
-                raise BaseExceptionGroup(
-                    f"pool.initialize: {len(failures)} of {wanted} connects failed", failures
-                )
+                self._unreserve(wanted)
+                await self._close_all(opened)
+                self._raise_initialize_failure(failures, wanted)
+            self._idle.extend(opened)
+            self._wake(everyone=True)
+            self._initialized = True
+
+    def _raise_initialize_failure(self, failures: list[BaseException], wanted: int) -> NoReturn:
+        for failure in failures:
+            if isinstance(failure, asyncio.CancelledError | KeyboardInterrupt | SystemExit):
+                raise failure
+        if not failures:
             raise DqliteConnectionError(f"Pool is closed (id={id(self)})")
+        for failure in failures:
+            logger.warning(
+                "pool.initialize: _create_connection failed: %s: %s",
+                type(failure).__name__,
+                failure,
+            )
+        if len(failures) == 1:
+            raise failures[0]
+        raise BaseExceptionGroup(
+            f"pool.initialize: {len(failures)} of {wanted} connects failed", failures
+        )
 
     @contextlib.asynccontextmanager
     async def acquire(self) -> AsyncIterator[DqliteConnection]:
@@ -212,40 +258,50 @@ class ConnectionPool:
         finally:
             await self._release(conn)
 
+    async def _park(self, seconds: float) -> None:
+        """Wait up to ``seconds`` for a wake-up."""
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            async with asyncio.timeout(seconds):
+                await waiter
+        except TimeoutError:
+            pass
+        except BaseException:
+            if waiter.done() and not waiter.cancelled():
+                # The wake-up arrived together with the cancel; hand it to the next waiter.
+                self._wake()
+            raise
+        finally:
+            with contextlib.suppress(ValueError):
+                self._waiters.remove(waiter)
+
     async def _acquire(self) -> DqliteConnection:
         self._check_usable()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._timeout
-        async with self._condition:
-            while True:
-                if self.closed:
-                    raise DqliteConnectionError(f"Pool is closed (id={id(self)})")
-                while self._idle:
-                    conn = self._idle.pop()
-                    if conn.is_connected:
-                        return conn
-                    self._size -= 1
-                    conn.terminate()
-                if self._size < self._max_size:
-                    self._size += 1
-                    break
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise DqliteConnectionError(
-                        "Timed out waiting for a connection from the pool "
-                        f"(max_size={self._max_size}, "
-                        f"checked_out={self._size - len(self._idle)}, timeout={self._timeout}s)"
-                    )
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(remaining):
-                        await self._condition.wait()
+        while True:
+            if self.closed:
+                raise DqliteConnectionError(f"Pool is closed (id={id(self)})")
+            conn = self._take_idle()
+            if conn is not None:
+                return conn
+            if self._size < self._max_size:
+                self._reserve(1)
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise DqliteConnectionError(
+                    "Timed out waiting for a connection from the pool "
+                    f"(max_size={self._max_size}, "
+                    f"checked_out={self._size - len(self._idle)}, timeout={self._timeout}s)"
+                )
+            await self._park(remaining)
         try:
             async with asyncio.timeout(max(deadline - loop.time(), 0.001)):
                 return await self._create_connection()
         except BaseException as exc:
-            async with self._condition:
-                self._size -= 1
-                self._condition.notify()
+            self._unreserve(1)
             if isinstance(exc, TimeoutError):
                 raise DqliteConnectionError(
                     "Timed out creating a fresh connection from the pool "
@@ -256,16 +312,12 @@ class ConnectionPool:
     async def _release(self, conn: DqliteConnection) -> None:
         if get_current_pid() != self._pid:
             return
-        keep = await self._reset(conn)
-        async with self._condition:
-            if keep and not self.closed:
-                self._idle.append(conn)
-            else:
-                keep = False
-                self._size -= 1
-            self._condition.notify()
-        if not keep:
-            await self._close_quietly(conn)
+        reusable = False
+        try:
+            reusable = await self._reset(conn)
+        finally:
+            if not self._checkin(conn, reusable):
+                await self._close_quietly(conn)
 
     async def _reset(self, conn: DqliteConnection) -> bool:
         """Roll back a possibly open transaction; False if the connection should be dropped."""
@@ -289,6 +341,15 @@ class ConnectionPool:
             logger.debug("pool: close failed", exc_info=True)
             conn.terminate()
 
+    async def _close_all(self, conns: list[DqliteConnection]) -> None:
+        try:
+            await asyncio.gather(*(self._close_quietly(c) for c in conns), return_exceptions=True)
+        except BaseException:
+            # Cancelled, maybe before the closes ran; nothing else holds these, so drop them.
+            for conn in conns:
+                conn.terminate()
+            raise
+
     async def close(self) -> None:
         """Close idle connections; checked-out ones close when returned. Idempotent."""
         if self.closed:
@@ -297,11 +358,9 @@ class ConnectionPool:
         self._finalizer.detach()
         if get_current_pid() != self._pid:
             return
-        async with self._condition:
-            idle, self._idle = self._idle, []
-            self._size -= len(idle)
-            self._condition.notify_all()
-        await asyncio.gather(*(self._close_quietly(c) for c in idle), return_exceptions=True)
+        idle, self._idle = self._idle, []
+        self._unreserve(len(idle))
+        await self._close_all(idle)
 
     # -- convenience -------------------------------------------------------------
 
