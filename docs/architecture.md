@@ -25,7 +25,7 @@ dqlitewire          codec
 | `cluster.py` | `ClusterClient`: `find_leader`, `connect`, admin RPCs, redirect policies |
 | `pool.py` | `ConnectionPool` |
 | `node_store.py` | `NodeInfo`, `NodeStore`, `MemoryNodeStore`, `YamlNodeStore` |
-| `sql.py` | lexical SQL helpers shared with the dbapi layer |
+| `sql.py` | the SQL lexer shared with the dbapi layer |
 | `_validate.py` | `parse_address`, `validate_timeout`, defaults |
 | `_dial.py` | TCP dialing with keepalive; the `DialFunc` hook |
 | `retry.py` | `retry_with_backoff` |
@@ -87,8 +87,9 @@ does not recognise leaves the state alone or makes it `UNKNOWN`.
 | the server replies "no transaction is active", whatever the request | `NONE` | `NONE` | `NONE` | `NONE` |
 | the session is lost or closed | `NONE` | `NONE` | `NONE` | `NONE` |
 
-Comments and byte order marks are ignored wherever they appear, so
-`ROLLBACK /* note */ TO a` is a rollback to a savepoint. A successful
+Statements are read through the lexer described under "SQL lexer", so comments
+are ignored wherever they appear and `ROLLBACK /* note */ TO a` is a rollback
+to a savepoint. A successful
 multi-statement request applies the rows above to each statement in order.
 A failed one may have run some of its statements: the server stops at the
 first failing statement of an `execute` and keeps the ones before it, without
@@ -107,12 +108,73 @@ Each reader takes the state in its own safe direction:
   in the two `OPEN_` states. In `UNKNOWN` it sends `BEGIN` and lets the server
   answer.
 
-Known limits. The split into statements is lexical, and `BEGIN` and `END` are
-also legal identifiers, so a trigger body that uses them as column names can
-be split in the wrong place. `INSERT OR ROLLBACK`, an `ON CONFLICT ROLLBACK`
-clause and `RAISE(ROLLBACK, ...)` end the transaction with a constraint error
-that the tracker treats like any failed statement: `in_transaction` stays
-`True` until the next `COMMIT` or `ROLLBACK`.
+Known limit. `INSERT OR ROLLBACK`, an `ON CONFLICT ROLLBACK` clause and
+`RAISE(ROLLBACK, ...)` end the transaction with a constraint error that the
+tracker treats like any failed statement: `in_transaction` stays `True` until
+the next `COMMIT` or `ROLLBACK`. Whether they fire is decided when the
+statement runs, so no reading of the text can tell.
+
+## SQL lexer
+
+`dqliteclient.sql` is the only place where either package reads SQL text.
+`tokens(sql)` cuts a string the way SQLite's tokenizer does and returns the
+tokens as a list of strings, without white space and comments. Each token is
+its exact source text, so a quoted name (`"begin"`, `` `begin` ``, `[begin]`)
+or a string never compares equal to a keyword. It recognises:
+
+- white space, `--` comments and `/* */` comments, including a block comment
+  that is never closed (SQLite reads it to the end of the text);
+- string literals, quoted identifiers in the three spellings, blob literals,
+  numbers;
+- identifiers and keywords, where `$` and every non-ASCII character are
+  identifier characters;
+- variables: `?`, `?NNN`, and `:name`, `@name`, `$name`, `#name`, whose name
+  may start with a digit;
+- punctuation, with `;` as its own token.
+
+A byte order mark is white space where a token would start, as in SQLite;
+glued to the end of a word it is part of that word, so `COMMIT` followed
+directly by one is not a `COMMIT` (SQLite rejects it too).
+
+Everything else is a few lines over the token list:
+
+| Function | Result |
+| --- | --- |
+| `keyword(token)` | the token upper-cased if it is an unquoted ASCII word, else `""` |
+| `leading_keyword(sql)` | the keyword of the first token; reads no further |
+| `main_verb(statement)` | the first word, or for `WITH` the verb of the statement after the CTEs |
+| `variables(statement)` | the variable tokens, in order |
+| `statements(sql)` | the tokens of each statement |
+| `split_statements(sql)` | the text of each statement |
+
+The verb after a `WITH` is found by structure: column lists and CTE bodies are
+parenthesised, so the first word after a closing top-level parenthesis that is
+not `AS` starts the main statement. White space, quoting, `MATERIALIZED`,
+nesting and CTE names such as `replace` do not matter. When no verb is found
+the answer is `WITH`, which every caller treats as "unknown".
+
+A `CREATE TRIGGER ... BEGIN ... END` is one statement. Its body ends at the
+`END` that stands where a body statement would start, which is the rule of
+SQLite's own grammar: a column named `end` or `begin` and the `END` of a
+`CASE` are never in that position.
+
+The lexer is checked against SQLite itself. `tests/test_sql_differential.py`
+runs a corpus through the standard library's `sqlite3` and compares what
+SQLite prepares, where it ends each statement, which statements use named
+variables and what each statement does (through the authorizer) with what the
+lexer and the tracker derive from the text.
+
+Remaining limits:
+
+- It is a lexer, not a parser. A statement is classified by its leading
+  keyword and a few shapes; text that SQLite would reject is still classified.
+- A `CREATE TRIGGER` in which no `BEGIN` is followed by the start of a
+  statement is not valid SQLite and is split at every `;`.
+- SQLite rejects a `BEGIN ... END` block inside a trigger body. Scripts that
+  contain one are kept in one piece, as before.
+- Token rules that vary between SQLite builds follow a default build of a
+  recent version: `$name(...)` and `$a::b` variables are recognised, and `_`
+  is accepted inside numbers.
 
 ## Writes in doubt
 
@@ -128,10 +190,9 @@ layer above it; the pool, `transaction()` and the dbapi only pass it on.
 A request can commit when, starting from the state above and walking its
 statements, it reaches `COMMIT`, `END` or `RELEASE`, or a write while not in
 `OPEN_BEGIN`. A write is anything but `SELECT`, `VALUES`, `EXPLAIN`, a
-`PRAGMA` without a value (no `=` and no `(`), a `WITH` that names no
-`INSERT`, `UPDATE`, `DELETE` or `REPLACE`, or text that is empty once
-comments are removed. A statement the classifier does not recognise counts
-as a write.
+`PRAGMA` without a value (no `=` and no `(`), a `WITH` whose main statement
+is a `SELECT` or a `VALUES`, or text that is empty once comments are removed.
+A statement the classifier does not recognise counts as a write.
 
 | Request | Failure | Raised |
 | --- | --- | --- |
@@ -156,8 +217,7 @@ The rule over-reports in these cases, where nothing can have been applied:
 - a `PRAGMA` that takes an argument but only reads (`PRAGMA table_info(t)`)
   or only changes the session (`PRAGMA foreign_keys = ON`); there is no list
   of read-only pragmas;
-- a read-only `WITH` that mentions one of the four words outside a string,
-  such as a call to `replace()`;
+- a `WITH` whose main statement cannot be found, which SQLite would reject;
 - a `RELEASE` of an inner savepoint, and any write in `OPEN_SAVEPOINT` or
   `UNKNOWN` while the server does have a transaction open;
 - a failure while sending, when no complete request reached the server.

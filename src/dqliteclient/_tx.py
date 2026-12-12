@@ -6,16 +6,10 @@ The wire protocol does not report whether a transaction is open. The state retur
 """
 
 import enum
-import re
 from collections.abc import Sequence
 from typing import Final
 
-from dqliteclient.sql import (
-    blank_literals_and_comments,
-    leading_keyword,
-    split_statements,
-    strip_leading_comments,
-)
+from dqliteclient.sql import keyword, leading_keyword, main_verb, statements, tokens
 
 __all__ = ["Kind", "TxState", "after_failure", "after_success", "classify", "may_commit"]
 
@@ -41,16 +35,19 @@ class Kind(enum.Enum):
 
 _TX_CONTROL: Final[frozenset[Kind]] = frozenset(Kind) - {Kind.WRITE, Kind.READ}
 _READ_KEYWORDS: Final[frozenset[str]] = frozenset({"SELECT", "VALUES", "EXPLAIN"})
-_DML_WORD_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE
+_NEEDS_ALL_TOKENS: Final[frozenset[str]] = frozenset(
+    {"", "COMMIT", "END", "ROLLBACK", "PRAGMA", "WITH"}
 )
 
 
 def classify(sql: str) -> tuple[Kind, ...]:
     """The kind of each statement in ``sql``, in order."""
-    if ";" not in sql:
-        return (_classify_statement(sql),)
-    return tuple(_classify_statement(statement) for statement in split_statements(sql))
+    if ";" in sql:
+        return tuple(
+            _classify_statement(keyword(statement[0]), statement) for statement in statements(sql)
+        )
+    first = leading_keyword(sql)
+    return (_classify_statement(first, tokens(sql) if first in _NEEDS_ALL_TOKENS else ()),)
 
 
 def may_commit(state: TxState, kinds: Sequence[Kind]) -> bool:
@@ -109,11 +106,10 @@ def _advance(state: TxState, kind: Kind) -> TxState:
     return state
 
 
-def _classify_statement(statement: str) -> Kind:
-    keyword = leading_keyword(statement)
-    if keyword in _READ_KEYWORDS:
+def _classify_statement(first: str, statement: Sequence[str]) -> Kind:
+    if first in _READ_KEYWORDS:
         return Kind.READ
-    match keyword:
+    match first:
         case "BEGIN":
             return Kind.BEGIN
         case "SAVEPOINT":
@@ -121,25 +117,22 @@ def _classify_statement(statement: str) -> Kind:
         case "RELEASE":
             return Kind.RELEASE
         case "COMMIT" | "END":
-            return Kind.COMMIT if not _words_after_transaction(statement) else Kind.UNCLEAR_END
+            return Kind.COMMIT if not _after_transaction(statement) else Kind.UNCLEAR_END
         case "ROLLBACK":
-            rest = _words_after_transaction(statement)
+            rest = _after_transaction(statement)
             if not rest:
                 return Kind.ROLLBACK
-            return Kind.ROLLBACK_TO if rest[0] == "TO" else Kind.UNCLEAR_END
+            return Kind.ROLLBACK_TO if keyword(rest[0]) == "TO" else Kind.UNCLEAR_END
         case "PRAGMA":
-            blanked = blank_literals_and_comments(statement)
-            return Kind.WRITE if "=" in blanked or "(" in blanked else Kind.READ
+            return Kind.WRITE if "=" in statement or "(" in statement else Kind.READ
         case "WITH":
-            blanked = blank_literals_and_comments(statement)
-            return Kind.WRITE if _DML_WORD_RE.search(blanked) else Kind.READ
+            return Kind.READ if main_verb(statement) in ("SELECT", "VALUES") else Kind.WRITE
         case "":
-            return Kind.WRITE if strip_leading_comments(statement) else Kind.READ
+            return Kind.WRITE if statement else Kind.READ
     return Kind.WRITE
 
 
-def _words_after_transaction(statement: str) -> list[str]:
-    """Upper-cased words after the leading keyword and an optional ``TRANSACTION``."""
-    blanked = blank_literals_and_comments(statement).replace("﻿", " ")
-    rest = blanked.upper().split()[1:]
-    return rest[1:] if rest[:1] == ["TRANSACTION"] else rest
+def _after_transaction(statement: Sequence[str]) -> Sequence[str]:
+    """The tokens after the leading keyword and an optional ``TRANSACTION``."""
+    rest = statement[1:]
+    return rest[1:] if rest and keyword(rest[0]) == "TRANSACTION" else rest

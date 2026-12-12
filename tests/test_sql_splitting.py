@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from dqliteclient.sql import _scan_for_trigger_begin
 from dqliteclient.sql import split_statements as _split_top_level_statements
 
 # ``_split_top_level_statements`` keeps a CREATE TRIGGER BEGIN..END body as one
@@ -290,7 +289,7 @@ def test_non_trigger_create_statements_split_normally() -> None:
     assert len(pieces) == 3
 
 
-# ``_scan_for_trigger_begin`` tracks paren depth and quote-styled identifiers in
+# The splitter tracks paren depth and quote-styled identifiers in
 # the trigger preamble: a ``WHEN (...BEGIN...)`` clause or a quoted ``"BEGIN"``
 # must not false-match the standalone body-opening ``BEGIN``.
 
@@ -359,36 +358,84 @@ class TestPreambleComments:
         assert len(pieces) == 1
 
 
-# ``_scan_for_trigger_begin`` bails (returns 0) on SQLite's short-form
-# ``CREATE TRIGGER ... INSERT ...;`` with no BEGIN..END; otherwise it would treat
-# the rest of the script as trigger body and swallow subsequent statements.
+# SQLite has no ``CREATE TRIGGER ... INSERT ...;`` without BEGIN..END. The splitter must
+# not take the rest of such a script for a trigger body and swallow the statements after it.
 
 
-def test_short_form_trigger_no_begin_returns_zero() -> None:
-    sql = "CREATE TRIGGER x AFTER INSERT ON t INSERT INTO log VALUES(1);"
-    after_create = len("CREATE")
-    result = _scan_for_trigger_begin(sql, after_create, len(sql))
-    assert result == 0, (
-        "short-form trigger (no BEGIN..END) must bail with 0 so "
-        "the outer splitter treats the trailing ';' as a real "
-        "statement boundary"
+def test_short_form_trigger_no_begin_splits_at_its_semicolon() -> None:
+    sql = "CREATE TRIGGER x AFTER INSERT ON t INSERT INTO log VALUES(1); SELECT 1"
+    assert _split_top_level_statements(sql) == [
+        "CREATE TRIGGER x AFTER INSERT ON t INSERT INTO log VALUES(1)",
+        "SELECT 1",
+    ]
+
+
+def test_full_form_trigger_with_when_clause_is_one_piece() -> None:
+    trigger = "CREATE TRIGGER x AFTER INSERT ON t WHEN (a > 0) BEGIN INSERT INTO log VALUES(1); END"
+    assert _split_top_level_statements(f"{trigger}; SELECT 1") == [trigger, "SELECT 1"]
+
+
+def test_short_form_with_paren_when_clause_then_no_begin_splits() -> None:
+    sql = "CREATE TRIGGER x AFTER UPDATE OF c ON t WHEN (a > 0) UPDATE other SET x=1; SELECT 1"
+    assert len(_split_top_level_statements(sql)) == 2
+
+
+# BEGIN and END are also legal column and table names, and CASE ... END is an expression.
+# Only the END standing where a body statement would start closes the trigger.
+
+
+class TestBeginEndCaseAsIdentifiers:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "UPDATE t SET end = 1",
+            "UPDATE t SET x = 1 WHERE end",
+            "UPDATE t SET x = 1 WHERE\nend",
+            "UPDATE t SET x = 1 WHERE begin",
+            "UPDATE t SET begin = end WHERE begin < end",
+            "SELECT end FROM t",
+            "SELECT begin, end FROM t ORDER BY end",
+            "INSERT INTO t (begin, end) VALUES (1, 2)",
+            "DELETE FROM end",
+            "SELECT * FROM begin",
+            'UPDATE t SET "end" = [begin], `case` = 1',
+            "UPDATE t SET x = CASE end WHEN 1 THEN begin ELSE end END",
+            "UPDATE t SET end = CASE WHEN begin THEN (CASE WHEN x THEN end END) END",
+            "INSERT INTO log VALUES ('; END; COMMIT')",
+            "INSERT INTO log SELECT 1 -- ; END\n",
+        ],
     )
+    def test_trigger_body_is_one_piece_and_what_follows_is_not_swallowed(self, body: str) -> None:
+        trigger = f"CREATE TRIGGER tr AFTER INSERT ON t BEGIN {body}; SELECT 1; END"
+        assert _split_top_level_statements(f"BEGIN; {trigger}; COMMIT") == [
+            "BEGIN",
+            trigger,
+            "COMMIT",
+        ]
 
+    @pytest.mark.parametrize(
+        "preamble",
+        [
+            "CREATE TRIGGER begin AFTER INSERT ON t",
+            "CREATE TRIGGER begin INSERT ON t",
+            'CREATE TRIGGER "begin" AFTER INSERT ON t',
+            "CREATE TRIGGER tr AFTER INSERT ON begin",
+            "CREATE TRIGGER tr AFTER UPDATE OF begin, end ON t",
+            "CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.begin",
+            "CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.x = NEW.begin",
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW WHEN NEW.x IN begin",
+            "CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.begin > 0 AND NEW.end",
+            "EXPLAIN CREATE TRIGGER tr AFTER INSERT ON t",
+        ],
+    )
+    def test_begin_as_a_name_before_the_body(self, preamble: str) -> None:
+        trigger = f"{preamble} BEGIN SELECT 1; SELECT 2; END"
+        assert _split_top_level_statements(f"{trigger}; COMMIT") == [trigger, "COMMIT"]
 
-def test_full_form_trigger_with_begin_returns_offset() -> None:
-    """Full-form trigger returns the offset just past BEGIN."""
-    sql = "CREATE TRIGGER x AFTER INSERT ON t WHEN (a > 0) BEGIN INSERT INTO log VALUES(1); END;"
-    after_create = len("CREATE")
-    result = _scan_for_trigger_begin(sql, after_create, len(sql))
-    assert result > 0, "full-form trigger must locate BEGIN"
-    assert sql[result - 5 : result] == "BEGIN"
-
-
-def test_short_form_with_paren_when_clause_then_no_begin_bails() -> None:
-    """A parenthesised WHEN clause then a short-form body (no BEGIN) still bails
-    on the trailing ``;`` rather than treating the post-WHEN body as trigger
-    content."""
-    sql = "CREATE TRIGGER x AFTER UPDATE OF c ON t WHEN (a > 0) UPDATE other SET x=1;"
-    after_create = len("CREATE")
-    result = _scan_for_trigger_begin(sql, after_create, len(sql))
-    assert result == 0
+    def test_case_end_outside_a_trigger(self) -> None:
+        sql = "SELECT CASE WHEN a THEN 1 END FROM t; SELECT end FROM t; END"
+        assert _split_top_level_statements(sql) == [
+            "SELECT CASE WHEN a THEN 1 END FROM t",
+            "SELECT end FROM t",
+            "END",
+        ]
