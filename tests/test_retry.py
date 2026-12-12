@@ -792,4 +792,4 @@ async def test_retry_ambiguous_is_keyword_only() -> None:
         return None
 
     with pytest.raises(TypeError):
-        await retry_with_backoff(func, 5, 0.1, 10.0, 0.1, None, (OSError,), (), True)  # type: ignore[misc]
+        await retry_with_backoff(func, 5, 0.1, 10.0, 0.1, None, (OSError,), (), True)  # type: ignore[misc,call-arg,unused-ignore]
