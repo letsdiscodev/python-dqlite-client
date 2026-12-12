@@ -9,6 +9,8 @@ import pytest
 
 import dqliteclient.retry as _retry_mod
 from dqliteclient.exceptions import (
+    AmbiguousCommitError,
+    AmbiguousConnectionError,
     ClusterError,
     DataError,
     DqliteConnectionError,
@@ -719,3 +721,75 @@ async def test_leaf_retryable_path_still_works() -> None:
     )
     assert result == "ok"
     assert attempts == 2
+
+
+class _CallerExcluded(Exception):
+    pass
+
+
+def _in_doubt(kind: str) -> AmbiguousCommitError:
+    if kind == "lost-session":
+        return AmbiguousConnectionError("connection lost before the reply")
+    return AmbiguousCommitError("leadership lost", 10506)
+
+
+async def _attempts_until_raised(exc: BaseException, **kwargs: object) -> int:
+    attempts = 0
+
+    async def func() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise exc
+
+    with pytest.raises(type(exc)):
+        await retry_with_backoff(func, max_attempts=3, base_delay=0, **kwargs)  # type: ignore[arg-type]
+    return attempts
+
+
+_RETRY_EVERYTHING = {"retryable_exceptions": (Exception,)}
+
+
+@pytest.mark.parametrize("kind", ["lost-session", "leadership-lost"])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"excluded_exceptions": ()},
+        {"excluded_exceptions": (_CallerExcluded,)},
+        _RETRY_EVERYTHING,
+        {**_RETRY_EVERYTHING, "excluded_exceptions": (_CallerExcluded,)},
+        {"retry_ambiguous": False, **_RETRY_EVERYTHING, "excluded_exceptions": ()},
+    ],
+)
+async def test_in_doubt_write_is_never_retried_by_default(
+    kind: str, kwargs: dict[str, object]
+) -> None:
+    assert await _attempts_until_raised(_in_doubt(kind), **kwargs) == 1
+
+
+async def test_group_with_an_in_doubt_leaf_is_not_retried() -> None:
+    group = BaseExceptionGroup("g", [DqliteConnectionError("x"), _in_doubt("lost-session")])
+    assert await _attempts_until_raised(group, excluded_exceptions=(_CallerExcluded,)) == 1
+    assert await _attempts_until_raised(group, retry_ambiguous=True) == 3
+
+
+async def test_retry_ambiguous_lets_the_exception_tuples_decide() -> None:
+    lost, leadership = _in_doubt("lost-session"), _in_doubt("leadership-lost")
+    assert await _attempts_until_raised(lost, retry_ambiguous=True) == 3
+    # An in-doubt write that is not a connection error is not in the default retryable set.
+    assert await _attempts_until_raised(leadership, retry_ambiguous=True) == 1
+    assert await _attempts_until_raised(leadership, retry_ambiguous=True, **_RETRY_EVERYTHING) == 3
+    assert (
+        await _attempts_until_raised(
+            lost, retry_ambiguous=True, excluded_exceptions=(AmbiguousCommitError,)
+        )
+        == 1
+    )
+
+
+async def test_retry_ambiguous_is_keyword_only() -> None:
+    async def func() -> None:
+        return None
+
+    with pytest.raises(TypeError):
+        await retry_with_backoff(func, 5, 0.1, 10.0, 0.1, None, (OSError,), (), True)  # type: ignore[misc]

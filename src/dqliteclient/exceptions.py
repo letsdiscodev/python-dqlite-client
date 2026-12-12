@@ -9,6 +9,7 @@ from dqlitewire import sanitize_server_text as _sanitize_server_text
 
 __all__ = [
     "AmbiguousCommitError",
+    "AmbiguousConnectionError",
     "ClusterError",
     "ClusterPolicyError",
     "DataError",
@@ -160,8 +161,26 @@ class OperationalError(DqliteError):
 
 
 class AmbiguousCommitError(OperationalError):
-    """COMMIT mid-flight failure with genuinely unknown server-side state.
+    """A request that can commit a write failed and the server-side outcome is unknown.
 
     The Raft entry may or may not have been replicated; the client cannot tell from the wire.
     Retries MUST be treated as at-least-once (use idempotent DML or an out-of-band state check).
+    ``code`` is ``None`` when the session was lost before any reply.
     """
+
+    # Wider than the parent's int: a lost session has no result code to report.
+    code: int | None  # type: ignore[assignment]
+
+    def __init__(
+        self, message: str, code: int | None = None, *, raw_message: str | None = None
+    ) -> None:
+        super().__init__(message, code, raw_message=raw_message)  # type: ignore[arg-type]
+
+
+class AmbiguousConnectionError(DqliteConnectionError, AmbiguousCommitError):  # type: ignore[misc]
+    """The session was lost before the reply to a request that can commit a write."""
+
+    def __init__(
+        self, message: str, code: int | None = None, *, raw_message: str | None = None
+    ) -> None:
+        AmbiguousCommitError.__init__(self, message, code, raw_message=raw_message)

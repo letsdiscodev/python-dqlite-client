@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from types import TracebackType
 from typing import Any, Final, NoReturn, Self
 
+from dqliteclient import _tx
 from dqliteclient._dial import DialFunc, open_connection
 from dqliteclient._validate import (
     CLOSE_TIMEOUT_FLOOR,
@@ -21,6 +22,7 @@ from dqliteclient._validate import (
 )
 from dqliteclient.exceptions import (
     AmbiguousCommitError,
+    AmbiguousConnectionError,
     DataError,
     DqliteConnectionError,
     InterfaceError,
@@ -28,12 +30,6 @@ from dqliteclient.exceptions import (
     ProtocolError,
 )
 from dqliteclient.protocol import DqliteProtocol, validate_positive_int_or_none
-from dqliteclient.sql import (
-    is_keyword_boundary,
-    leading_keyword,
-    split_statements,
-    strip_leading_comments,
-)
 from dqlitewire import (
     DEFAULT_MAX_CONTINUATION_FRAMES,
     DEFAULT_MAX_TOTAL_ROWS,
@@ -61,13 +57,17 @@ _LEADERSHIP_LOST_CODES: Final[frozenset[int]] = frozenset(
 
 def is_no_transaction_error(exc: BaseException) -> bool:
     """True for the server's "no transaction is active" reply to COMMIT / ROLLBACK."""
-    if not isinstance(exc, OperationalError) or primary_sqlite_code(exc.code) != 1:
+    if not isinstance(exc, OperationalError) or exc.code is None:
+        return False
+    if primary_sqlite_code(exc.code) != 1:
         return False
     text = (exc.raw_message or exc.message).lower()
     return any(s in text for s in NO_TRANSACTION_MESSAGE_SUBSTRINGS)
 
 
 def _is_leader_change(exc: OperationalError) -> bool:
+    if exc.code is None:
+        return False
     if exc.code in LEADER_ERROR_CODES:
         return True
     text = (exc.raw_message or exc.message or "").lower()
@@ -146,7 +146,7 @@ class DqliteConnection:
         self._trust_server_heartbeat = trust_server_heartbeat
         self._protocol: DqliteProtocol | None = None
         self._db_id: int | None = None
-        self._in_transaction = False
+        self._tx = _tx.TxState.NONE
         self._busy = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._state = _State(address)
@@ -170,8 +170,8 @@ class DqliteConnection:
 
     @property
     def in_transaction(self) -> bool:
-        """Conservative local view of whether a transaction is open; see docs/architecture.md."""
-        return self._in_transaction
+        """True unless no transaction is known to be open; see docs/architecture.md."""
+        return self._tx is not _tx.TxState.NONE
 
     def __repr__(self) -> str:
         if self.closed:
@@ -305,7 +305,7 @@ class DqliteConnection:
     def _invalidate(self) -> None:
         protocol, self._protocol = self._protocol, None
         self._db_id = None
-        self._in_transaction = False
+        self._tx = _tx.TxState.NONE
         if protocol is not None:
             with contextlib.suppress(Exception):
                 protocol.close()
@@ -324,7 +324,7 @@ class DqliteConnection:
         self._finalizer.detach()
         protocol, self._protocol = self._protocol, None
         self._db_id = None
-        self._in_transaction = False
+        self._tx = _tx.TxState.NONE
         if protocol is None or os.getpid() != self._state.pid:
             return
         protocol.close()
@@ -355,60 +355,71 @@ class DqliteConnection:
 
     # -- RPC plumbing --------------------------------------------------------------
 
-    async def _run[T](self, fn: Callable[[DqliteProtocol, int], Awaitable[T]]) -> T:
+    async def _run[T](
+        self, sql: str, is_exec: bool, fn: Callable[[DqliteProtocol, int], Awaitable[T]]
+    ) -> T:
         with self._operation():
             if self._protocol is None or self._db_id is None:
                 raise DqliteConnectionError("Not connected")
+            if not self._protocol.is_alive:
+                # Nothing is sent, so the caller can tell this from a lost reply.
+                self._invalidate()
+                raise DqliteConnectionError("Not connected: the session was already closed")
+            kinds = _tx.classify(sql)
+            state = self._tx
             try:
-                return await fn(self._protocol, self._db_id)
+                result = await fn(self._protocol, self._db_id)
             except EncodeError as exc:
                 raise DataError(f"wire encode failed: {exc}") from exc
-            except (DqliteConnectionError, ProtocolError):
+            except (DqliteConnectionError, ProtocolError) as exc:
                 self._invalidate()
+                if _tx.may_commit(state, kinds):
+                    raise AmbiguousConnectionError(
+                        f"connection lost before the reply; the write may or may not have "
+                        f"been applied: {exc}",
+                        raw_message=exc.raw_message,
+                    ) from exc
                 raise
             except OperationalError as exc:
-                self._on_operational_error(exc)
+                if _is_leader_change(exc):
+                    self._invalidate()
+                else:
+                    self._tx = _tx.after_failure(
+                        state,
+                        kinds,
+                        is_exec=is_exec,
+                        no_transaction=is_no_transaction_error(exc),
+                        may_have_rolled_back=exc.code is not None
+                        and primary_sqlite_code(exc.code) in TX_AUTO_ROLLBACK_PRIMARY_CODES,
+                    )
+                if exc.code in _LEADERSHIP_LOST_CODES and _tx.may_commit(state, kinds):
+                    raise AmbiguousCommitError(
+                        f"leadership lost; the write may or may not have been applied: "
+                        f"{exc.message}",
+                        exc.code,
+                        raw_message=exc.raw_message,
+                    ) from exc
                 raise
             except BaseException:
                 # Cancelled or interrupted mid round-trip: the wire position is unknown.
                 self._invalidate()
                 raise
-
-    def _on_operational_error(self, exc: OperationalError) -> None:
-        if _is_leader_change(exc):
-            self._invalidate()
-            return
-        primary = primary_sqlite_code(exc.code)
-        if primary in TX_AUTO_ROLLBACK_PRIMARY_CODES or is_no_transaction_error(exc):
-            self._in_transaction = False
-
-    def _track_transaction(self, sql: str) -> None:
-        for statement in split_statements(sql):
-            keyword = leading_keyword(statement)
-            if keyword in ("BEGIN", "SAVEPOINT"):
-                self._in_transaction = True
-            elif (
-                keyword in ("COMMIT", "END")
-                or keyword == "ROLLBACK"
-                and not _is_rollback_to(statement)
-            ):
-                self._in_transaction = False
+            self._tx = _tx.after_success(state, kinds)
+            return result
 
     # -- SQL -------------------------------------------------------------------------
 
     async def execute(self, sql: str, params: Sequence[Any] | None = None) -> tuple[int, int]:
         """Execute a statement; return ``(last_insert_id, rows_affected)``."""
         self._validate_params(params)
-        result = await self._run(lambda p, db: p.exec_sql(db, sql, params))
-        self._track_transaction(sql)
-        return result
+        return await self._run(sql, True, lambda p, db: p.exec_sql(db, sql, params))
 
     async def query_raw(
         self, sql: str, params: Sequence[Any] | None = None
     ) -> tuple[list[str], list[list[Any]]]:
         """Run a query; return ``(column_names, rows)``."""
         self._validate_params(params)
-        return await self._run(lambda p, db: p.query_sql(db, sql, params))
+        return await self._run(sql, False, lambda p, db: p.query_sql(db, sql, params))
 
     async def query_raw_typed(
         self, sql: str, params: Sequence[Any] | None = None
@@ -416,7 +427,7 @@ class DqliteConnection:
         """Run a query; return ``(column_names, column_types, row_types, rows)`` with wire
         ``ValueType`` codes per column (first row) and per row."""
         self._validate_params(params)
-        return await self._run(lambda p, db: p.query_sql_typed(db, sql, params))
+        return await self._run(sql, False, lambda p, db: p.query_sql_typed(db, sql, params))
 
     async def fetch(self, sql: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         columns, rows = await self.query_raw(sql, params)
@@ -442,10 +453,9 @@ class DqliteConnection:
     async def transaction(self) -> AsyncIterator[None]:
         """``BEGIN`` on entry, ``COMMIT`` on clean exit, ``ROLLBACK`` if the body raises.
 
-        Losing leadership during ``COMMIT`` raises :class:`AmbiguousCommitError`: the
-        write may or may not have been applied.
+        A ``COMMIT`` whose outcome is unknown raises :class:`AmbiguousCommitError`.
         """
-        if self._in_transaction:
+        if self._tx in (_tx.TxState.OPEN_BEGIN, _tx.TxState.OPEN_SAVEPOINT):
             raise InterfaceError("Nested transactions are not supported; use SAVEPOINT directly")
         await self.execute("BEGIN")
         try:
@@ -453,17 +463,7 @@ class DqliteConnection:
         except BaseException:
             await self._rollback_after()
             raise
-        try:
-            await self.execute("COMMIT")
-        except OperationalError as exc:
-            if exc.code in _LEADERSHIP_LOST_CODES:
-                raise AmbiguousCommitError(
-                    f"leadership lost during COMMIT; the transaction may or may not have "
-                    f"been applied: {exc.message}",
-                    exc.code,
-                    raw_message=exc.raw_message,
-                ) from exc
-            raise
+        await self.execute("COMMIT")
 
     async def _rollback_after(self) -> None:
         where = f"(address={sanitize_for_log(self._address)}, id={id(self)})"
@@ -480,11 +480,3 @@ class DqliteConnection:
         except Exception:
             logger.debug("transaction rollback failed %s", where, exc_info=True)
             self._invalidate()
-
-
-def _is_rollback_to(statement: str) -> bool:
-    rest = strip_leading_comments(statement)[len("ROLLBACK") :].lstrip()
-    upper = rest.upper()
-    if upper.startswith("TRANSACTION") and is_keyword_boundary(upper, len("TRANSACTION")):
-        upper = upper[len("TRANSACTION") :].lstrip()
-    return upper.startswith("TO") and is_keyword_boundary(upper, 2)

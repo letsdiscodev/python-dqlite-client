@@ -8,6 +8,7 @@ from typing import Final
 
 from dqliteclient._validate import validate_max_attempts
 from dqliteclient.exceptions import (
+    AmbiguousCommitError,
     ClusterError,
     ClusterPolicyError,
     DqliteConnectionError,
@@ -53,11 +54,16 @@ async def retry_with_backoff[T](
     max_elapsed_seconds: float | None = None,
     retryable_exceptions: tuple[type[BaseException], ...] = _DEFAULT_RETRYABLE,
     excluded_exceptions: tuple[type[BaseException], ...] = _DEFAULT_EXCLUDED,
+    *,
+    retry_ambiguous: bool = False,
 ) -> T:
     """Retry an async function with exponential backoff.
 
-    UNSAFE for non-idempotent SQL: a transport failure can fire after the write is
-    Raft-committed but before the client sees success, so retry duplicates the write.
+    A write whose outcome is unknown (AmbiguousCommitError and subclasses) is never
+    retried, whatever the two exception tuples say, unless retry_ambiguous is true; then
+    the tuples decide as for any other error. Retrying one can apply the write twice.
+    Still UNSAFE for non-idempotent SQL where the client cannot tell the outcome is
+    unknown, such as a caller-side timeout or cancellation (see docs/architecture.md).
     The default retryable set omits OperationalError to avoid retrying SQL-level failures.
 
     jitter must be in [0, 1) so the backoff can never be multiplied down to zero.
@@ -87,6 +93,9 @@ async def retry_with_backoff[T](
             raise ValueError(
                 f"max_elapsed_seconds must be a positive finite number, got {max_elapsed_seconds}"
             )
+
+    if not retry_ambiguous:
+        excluded_exceptions = (*excluded_exceptions, AmbiguousCommitError)
 
     loop = asyncio.get_running_loop()
     deadline = None if max_elapsed_seconds is None else loop.time() + max_elapsed_seconds

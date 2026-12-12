@@ -96,28 +96,45 @@ async def connected_connection(
 
 
 class FakeProtocol:
-    """Stands in for ``DqliteProtocol``: records statements, fails on request."""
+    """Stands in for ``DqliteProtocol``: records statements, fails or hangs on request.
+
+    ``fail_with`` and ``hang`` are keyed by the statement's first word; ``fail_next`` fails
+    the next request whatever it is.
+    """
 
     def __init__(self) -> None:
         self.is_alive = True
         self.sent: list[str] = []
         self.fail_with: dict[str, BaseException] = {}
+        self.fail_next: BaseException | None = None
         self.hang: set[str] = set()
 
-    async def exec_sql(self, db_id: int, sql: str, params: Any) -> tuple[int, int]:
+    async def _request(self, sql: str) -> None:
         self.sent.append(sql)
-        keyword = sql.split()[0].upper()
+        exc, self.fail_next = self.fail_next, None
+        if exc is not None:
+            raise exc
+        keyword = sql.split()[0].upper() if sql.split() else ""
         if keyword in self.fail_with:
             raise self.fail_with[keyword]
         if keyword in self.hang:
             await asyncio.Event().wait()
+
+    async def exec_sql(self, db_id: int, sql: str, params: Any) -> tuple[int, int]:
+        await self._request(sql)
         return (0, 0)
 
     async def query_sql(
         self, db_id: int, sql: str, params: Any
     ) -> tuple[list[str], list[list[Any]]]:
-        self.sent.append(sql)
+        await self._request(sql)
         return (["x"], [[1]])
+
+    async def query_sql_typed(
+        self, db_id: int, sql: str, params: Any
+    ) -> tuple[list[str], list[int], list[list[int]], list[list[Any]]]:
+        await self._request(sql)
+        return (["x"], [1], [[1]], [[1]])
 
     def close(self) -> None:
         self.is_alive = False
