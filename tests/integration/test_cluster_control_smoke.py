@@ -45,3 +45,14 @@ async def test_cluster_control_force_leader_flip_converges(cluster_control: obje
     with contextlib.suppress(Exception):
         await cluster_control.transfer_leadership_to(starting_leader.node_id)
         await cluster_control.wait_for_leader_change(result.leader_after)
+
+
+@pytest.mark.integration
+async def test_original_leader_restored_puts_the_leader_back(cluster_control: object) -> None:
+    from dqlitetestlib import TestClusterControl
+
+    assert isinstance(cluster_control, TestClusterControl)
+    async with cluster_control.original_leader_restored() as original:
+        result = await cluster_control.force_leader_flip()
+        assert result.leader_after != original.address
+    assert await cluster_control.find_leader() == original.address
