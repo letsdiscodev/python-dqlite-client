@@ -33,18 +33,10 @@ async def test_cluster_control_force_leader_flip_converges(cluster_control: obje
 
     assert isinstance(cluster_control, TestClusterControl)
 
-    starting_leader = await cluster_control.current_leader_node()
-
-    result = await cluster_control.force_leader_flip()
-    assert result.leader_after == result.target.address
-    assert result.target.node_id != starting_leader.node_id
-
-    # Best-effort restore of the original leader for subsequent tests.
-    import contextlib
-
-    with contextlib.suppress(Exception):
-        await cluster_control.transfer_leadership_to(starting_leader.node_id)
-        await cluster_control.wait_for_leader_change(result.leader_after)
+    async with cluster_control.original_leader_restored() as starting_leader:
+        result = await cluster_control.force_leader_flip()
+        assert result.leader_after == result.target.address
+        assert result.target.node_id != starting_leader.node_id
 
 
 @pytest.mark.integration

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import TYPE_CHECKING
 
 import pytest
@@ -110,10 +109,6 @@ async def test_pool_leader_flip_mid_tx_loser_rolled_back(
             rows = await check.fetchall("SELECT marker FROM leader_flip_t")
             markers = {r[0] for r in rows}
             assert "C" in markers, f"post-flip INSERT did not commit; got rows {rows!r}"
-
-        # Best-effort restore so subsequent tests start from the same leader.
-        with contextlib.suppress(Exception):
-            await cluster_control.transfer_leadership_to(starting_leader.node_id)
-            await cluster_control.wait_for_leader_change(flip.leader_after)
     finally:
         await pool.close()
+        await cluster_control.restore_leader(starting_leader)
