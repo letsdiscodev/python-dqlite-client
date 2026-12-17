@@ -508,6 +508,11 @@ async def test_cancel_between_to_thread_return_and_assignment_does_not_diverge(
         f"disk should hold the NEW membership after the rename completed; got {disk_nodes}"
     )
 
+    # The loop publishes the new nodes in a callback scheduled after the worker returns.
+    for _ in range(200):
+        if tuple(await store.get_nodes()) == disk_nodes:
+            break
+        await asyncio.sleep(0.01)
     in_memory = tuple(await store.get_nodes())
     assert in_memory == disk_nodes, (
         f"in-memory _nodes diverged from on-disk after cancel: "
