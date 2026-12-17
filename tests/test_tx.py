@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import itertools
+import sqlite3
+from pathlib import Path
 
 import pytest
 
+from dqliteclient import _tx
 from dqliteclient._tx import Kind, TxState, after_failure, after_success, classify, may_commit
 
 NONE, BEGUN, SAVEPOINT, UNKNOWN = (
@@ -66,6 +69,18 @@ STATES = [NONE, BEGUN, SAVEPOINT, UNKNOWN]
         ("WITH s AS (SELECT 1) VALUES (1)", [Kind.READ]),
         ("PRAGMA user_version", [Kind.READ]),
         ("PRAGMA main.user_version", [Kind.READ]),
+        # pragmas that never write, with an argument
+        ("PRAGMA query_only = 1", [Kind.READ]),
+        ("pragma Query_Only=0", [Kind.READ]),
+        ("PRAGMA query_only(1)", [Kind.READ]),
+        ("PRAGMA foreign_keys = ON", [Kind.READ]),
+        ("PRAGMA main.foreign_keys = OFF", [Kind.READ]),
+        ('PRAGMA "main".defer_foreign_keys = 1', [Kind.READ]),
+        ("PRAGMA /* c */ busy_timeout = 5000", [Kind.READ]),
+        ("PRAGMA table_info(t)", [Kind.READ]),
+        ('PRAGMA main.table_xinfo("t")', [Kind.READ]),
+        ("PRAGMA index_list(t)", [Kind.READ]),
+        ("PRAGMA foreign_key_list(t)", [Kind.READ]),
         ("", [Kind.READ]),
         ("  \ufeff -- only a comment", [Kind.READ]),
         ("/* only a comment */", [Kind.READ]),
@@ -87,9 +102,16 @@ STATES = [NONE, BEGUN, SAVEPOINT, UNKNOWN]
         ("PRAGMA [main].user_version=5", [Kind.WRITE]),
         ("PRAGMA `main`.user_version = 5", [Kind.WRITE]),
         ("PRAGMA main.user_version(5)", [Kind.WRITE]),
-        # over-reports: a PRAGMA allow-list is deliberately left out, and a WITH whose
-        # main statement cannot be found counts as a write
-        ("PRAGMA table_info(t)", [Kind.WRITE]),
+        # a pragma with an argument counts as a write unless it is listed as never
+        # writing; a quoted name is not looked up
+        ("PRAGMA journal_mode = WAL", [Kind.WRITE]),
+        ("PRAGMA query_only.user_version = 5", [Kind.WRITE]),
+        ('PRAGMA "query_only" = 1', [Kind.WRITE]),
+        ("PRAGMA = 1", [Kind.WRITE]),
+        ("PRAGMA main. = 1", [Kind.WRITE]),
+        # over-reports: a pragma that only reads but is not listed (integrity_check), and
+        # a WITH whose main statement cannot be found
+        ("PRAGMA integrity_check(10)", [Kind.WRITE]),
         ("WITH s AS (SELECT 1", [Kind.WRITE]),
         ("WITH s AS (SELECT 1) FROBNICATE", [Kind.WRITE]),
         # unrecognised leading text counts as a write
@@ -256,3 +278,28 @@ def test_may_commit_walks_the_batch_with_the_same_transitions(
     state: TxState, kinds: list[Kind], expected: bool
 ) -> None:
     assert may_commit(state, kinds) is expected
+
+
+@pytest.mark.parametrize("name", sorted(_tx._NEVER_WRITING_PRAGMAS))
+@pytest.mark.parametrize("argument", ["= 1", "= 0", "(t)", "(i)", "= 5000"])
+def test_never_writing_pragma_leaves_the_database_file_unchanged(
+    tmp_path: Path, name: str, argument: str
+) -> None:
+    path = tmp_path / "x.db"
+    setup = sqlite3.connect(path, isolation_level=None)
+    setup.executescript(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE t (a, b REFERENCES p (id));"
+        "CREATE INDEX i ON t (a);"
+        "INSERT INTO t VALUES (1, NULL);"
+    )
+    setup.close()
+    before = path.read_bytes()
+
+    connection = sqlite3.connect(path, isolation_level=None)
+    connection.execute(f"PRAGMA {name.lower()} {argument}").fetchall()
+    assert connection.total_changes == 0
+    connection.close()
+
+    assert path.read_bytes() == before
+    assert _tx.classify(f"PRAGMA {name.lower()} {argument}") == (Kind.READ,)

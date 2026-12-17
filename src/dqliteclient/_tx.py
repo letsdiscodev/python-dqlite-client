@@ -35,6 +35,27 @@ class Kind(enum.Enum):
 
 _TX_CONTROL: Final[frozenset[Kind]] = frozenset(Kind) - {Kind.WRITE, Kind.READ}
 _READ_KEYWORDS: Final[frozenset[str]] = frozenset({"SELECT", "VALUES", "EXPLAIN"})
+# Pragmas that write nothing to the database whatever their argument: they change a
+# setting of the session or report on the schema. A pragma that is not listed counts as a
+# write when it has an argument.
+_NEVER_WRITING_PRAGMAS: Final[frozenset[str]] = frozenset(
+    {
+        "BUSY_TIMEOUT",
+        "CACHE_SIZE",
+        "DEFER_FOREIGN_KEYS",
+        "FOREIGN_KEYS",
+        "IGNORE_CHECK_CONSTRAINTS",
+        "QUERY_ONLY",
+        "RECURSIVE_TRIGGERS",
+        "FOREIGN_KEY_LIST",
+        "INDEX_INFO",
+        "INDEX_LIST",
+        "INDEX_XINFO",
+        "TABLE_INFO",
+        "TABLE_LIST",
+        "TABLE_XINFO",
+    }
+)
 _NEEDS_ALL_TOKENS: Final[frozenset[str]] = frozenset(
     {"", "COMMIT", "END", "ROLLBACK", "PRAGMA", "WITH"}
 )
@@ -124,12 +145,20 @@ def _classify_statement(first: str, statement: Sequence[str]) -> Kind:
                 return Kind.ROLLBACK
             return Kind.ROLLBACK_TO if keyword(rest[0]) == "TO" else Kind.UNCLEAR_END
         case "PRAGMA":
-            return Kind.WRITE if "=" in statement or "(" in statement else Kind.READ
+            if "=" not in statement and "(" not in statement:
+                return Kind.READ
+            return Kind.READ if _pragma_name(statement) in _NEVER_WRITING_PRAGMAS else Kind.WRITE
         case "WITH":
             return Kind.READ if main_verb(statement) in ("SELECT", "VALUES") else Kind.WRITE
         case "":
             return Kind.WRITE if statement else Kind.READ
     return Kind.WRITE
+
+
+def _pragma_name(statement: Sequence[str]) -> str:
+    """The unquoted name in ``PRAGMA [schema.]name``, upper-cased, else ``""``."""
+    name = statement[3:4] if statement[2:3] == ["."] else statement[1:2]
+    return keyword(name[0]) if name else ""
 
 
 def _after_transaction(statement: Sequence[str]) -> Sequence[str]:

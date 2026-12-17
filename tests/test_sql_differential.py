@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from dqliteclient._tx import Kind, TxState, after_success, classify
+from dqliteclient._tx import _NEVER_WRITING_PRAGMAS, Kind, TxState, after_success, classify
 from dqliteclient.sql import split_statements, statements, tokens, variables
 
 SCHEMA = """
@@ -243,10 +243,14 @@ def test_statement_agrees_with_sqlite(sql: str) -> None:
     if transaction_control:
         assert {kind} == transaction_control
         return
-    # A PRAGMA counts as a write when it has an argument, whatever the PRAGMA.
+    # A PRAGMA counts as a write when it has an argument, unless listed as never writing.
     writes = any(
-        action not in READ_ACTIONS and (action != sqlite3.SQLITE_PRAGMA or value is not None)
-        for action, _, value in facts.actions
+        action not in READ_ACTIONS
+        and (
+            action != sqlite3.SQLITE_PRAGMA
+            or (value is not None and str(name).upper() not in _NEVER_WRITING_PRAGMAS)
+        )
+        for action, name, value in facts.actions
     )
     if tokens(sql)[0].upper() == "EXPLAIN":
         writes = False

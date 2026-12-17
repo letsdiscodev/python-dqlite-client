@@ -190,9 +190,22 @@ layer above it; the pool, `transaction()` and the dbapi only pass it on.
 A request can commit when, starting from the state above and walking its
 statements, it reaches `COMMIT`, `END` or `RELEASE`, or a write while not in
 `OPEN_BEGIN`. A write is anything but `SELECT`, `VALUES`, `EXPLAIN`, a
-`PRAGMA` without a value (no `=` and no `(`), a `WITH` whose main statement
-is a `SELECT` or a `VALUES`, or text that is empty once comments are removed.
+`PRAGMA` without a value (no `=` and no `(`), a `PRAGMA` from the list below,
+a `WITH` whose main statement is a `SELECT` or a `VALUES`, or text that is
+empty once comments are removed.
 A statement the classifier does not recognise counts as a write.
+
+A `PRAGMA` with a value counts as a write unless its unquoted name is one of
+these, which write nothing to the database whatever the value:
+
+- settings of the session: `busy_timeout`, `cache_size`,
+  `defer_foreign_keys`, `foreign_keys`, `ignore_check_constraints`,
+  `query_only`, `recursive_triggers`;
+- reports on the schema: `foreign_key_list`, `index_info`, `index_list`,
+  `index_xinfo`, `table_info`, `table_list`, `table_xinfo`.
+
+The list is `_NEVER_WRITING_PRAGMAS` in `_tx.py`. Add a pragma only when
+SQLite documents that it does not change the database file.
 
 | Request | Failure | Raised |
 | --- | --- | --- |
@@ -214,9 +227,8 @@ exception tuples it is given, unless called with `retry_ambiguous=True`.
 
 The rule over-reports in these cases, where nothing can have been applied:
 
-- a `PRAGMA` that takes an argument but only reads (`PRAGMA table_info(t)`)
-  or only changes the session (`PRAGMA foreign_keys = ON`); there is no list
-  of read-only pragmas;
+- a `PRAGMA` with an argument that writes nothing and is not in the list
+  below (`PRAGMA integrity_check(10)`), or whose name is quoted;
 - a `WITH` whose main statement cannot be found, which SQLite would reject;
 - a `RELEASE` of an inner savepoint, and any write in `OPEN_SAVEPOINT` or
   `UNKNOWN` while the server does have a transaction open;
