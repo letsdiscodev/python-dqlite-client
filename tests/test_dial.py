@@ -38,7 +38,7 @@ def _serve_one_connection() -> tuple[socket.socket, int, threading.Event]:
 
 @pytest.mark.asyncio
 async def test_open_connection_helper_enables_so_keepalive() -> None:
-    """The dial helper sets SO_KEEPALIVE=1 on the underlying socket."""
+    """The dial helper turns SO_KEEPALIVE on for the underlying socket."""
     from dqliteclient._dial import open_connection_with_keepalive
 
     srv, port, _ = _serve_one_connection()
@@ -51,7 +51,9 @@ async def test_open_connection_helper_enables_so_keepalive() -> None:
             sock = writer.get_extra_info("socket")
             assert sock is not None, "expected a socket from the dial"
             keepalive = sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
-            assert keepalive == 1, (
+            # A set flag reads back as 1 on Linux and as the flag's own value
+            # on macOS (8 here, 4 for TCP_NODELAY), so compare with 0.
+            assert keepalive != 0, (
                 f"SO_KEEPALIVE not set on dialed socket; got {keepalive}. "
                 "Half-open peers will not be detected within the kernel "
                 "keepalive interval."
@@ -59,7 +61,7 @@ async def test_open_connection_helper_enables_so_keepalive() -> None:
             # TCP_NODELAY: without it, Nagle + delayed-ACK can stall a
             # small RPC up to ~40 ms. Mirrors Go's net.Dialer default.
             nodelay = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
-            assert nodelay == 1, (
+            assert nodelay != 0, (
                 f"TCP_NODELAY not set on dialed socket; got {nodelay}. "
                 "Nagle's algorithm will stall small RPCs."
             )
